@@ -115,18 +115,27 @@ const LOW_FX = URL_PARAMS.get('fx') === 'low' || (URL_PARAMS.get('fx') !== 'high
 const RENDER_FRAME_MS = 1000 / 60;
 
 /**
- * Показ кадра камеры:
- *  - full  — весь кадр 4:3 с полосами по бокам экрана. На телефоне в горизонтали (~2.16:1) это в ~1.6 раза
- *            больше по вертикали, чем при обрезке, — игрокам не нужно отходить так далеко;
- *  - cover — на весь экран с обрезкой краёв кадра (как раньше).
- * Игровое поле совпадает с видимым кадром, поэтому предметы никогда не летят над полосами.
- * Переопределение: ?fit=full|cover
+ * Увеличение кадра камеры относительно «весь кадр виден» (вписан в экран с полосами):
+ *  - 1        — весь кадр 4:3; на горизонтальном телефоне (~2.16:1) поле почти квадратное, широкие полосы;
+ *  - 1.2      — по умолчанию на телефонах: поле ~16:10, полосы уже, видно ~83% высоты кадра
+ *               (на весь экран с обрезкой было ~62%) — игрокам всё ещё не нужно отходить далеко;
+ *  - Infinity — на весь экран с обрезкой (как на ПК).
+ * Игровое поле = видимая часть кадра, поэтому предметы никогда не летят над полосами.
+ * Переопределение: ?fit=full (1) | ?fit=cover | ?fit=1.3 (любое число ≥ 1)
  */
-const FRAME_FIT = ['full', 'cover'].includes(URL_PARAMS.get('fit'))
-    ? URL_PARAMS.get('fit')
-    : trackTuning.mobile
-    ? 'full'
-    : 'cover';
+const FRAME_ZOOM = (() => {
+    const v = URL_PARAMS.get('fit');
+    if (v === 'cover') return Infinity;
+    if (v === 'full') return 1;
+    const n = parseFloat(v);
+    if (Number.isFinite(n) && n >= 1) return n;
+    return trackTuning.mobile ? 1.2 : Infinity;
+})();
+/** Камера в 4:3 (полная матрица), когда кадр показывается не на весь экран */
+const FRAME_PREFER_4_3 = FRAME_ZOOM < Infinity;
+
+/** ?zoom=0 — не трогать зум камеры (проверить, не он ли тормозит заднюю камеру на Android) */
+const CAMERA_WIDEST_ZOOM = URL_PARAMS.get('zoom') !== '0';
 
 /** front | back — какой камерой снимать игроков (back = самая широкая задняя, для игры с телевизором) */
 let cameraFacing = localStorage.getItem(STORAGE_CAMERA) === 'back' ? 'back' : 'front';
@@ -2048,14 +2057,19 @@ function readViewportSize() {
 /** Последние применённые размеры (окно + кадр камеры) — без лишнего сброса canvas */
 let lastResizeKey = '';
 
-/** Прямоугольник игрового поля в окне: всё окно (cover) или вписанный кадр камеры (full) */
+/**
+ * Прямоугольник игрового поля в окне: кадр камеры, увеличенный в FRAME_ZOOM раз относительно
+ * «вписан целиком», но не крупнее «на весь экран»; что не влезло в окно — обрезается.
+ */
 function playAreaRect(vw, vh) {
     const camW = video.videoWidth;
     const camH = video.videoHeight;
-    if (FRAME_FIT !== 'full' || !camW || !camH) return { x: 0, y: 0, w: vw, h: vh };
-    const s = Math.min(vw / camW, vh / camH);
-    const w = Math.max(1, Math.round(camW * s));
-    const h = Math.max(1, Math.round(camH * s));
+    if (FRAME_ZOOM === Infinity || !camW || !camH) return { x: 0, y: 0, w: vw, h: vh };
+    const contain = Math.min(vw / camW, vh / camH);
+    const cover = Math.max(vw / camW, vh / camH);
+    const s = Math.min(cover, contain * FRAME_ZOOM);
+    const w = Math.max(1, Math.min(vw, Math.round(camW * s)));
+    const h = Math.max(1, Math.min(vh, Math.round(camH * s)));
     return { x: Math.floor((vw - w) / 2), y: Math.floor((vh - h) / 2), w, h };
 }
 
@@ -2173,14 +2187,18 @@ function waitForVideoReady(el, timeoutMs = 20000) {
 function cameraConstraintSets(facing) {
     const fm = facing === 'back' ? { facingMode: { ideal: 'environment' } } : { facingMode: 'user' };
     const sets = [];
-    if (trackTuning.android) {
-        sets.push({ video: { width: { ideal: 640, max: 640 }, height: { ideal: 480, max: 480 }, frameRate: { ideal: 30, max: 30 }, ...fm } });
-    } else if (FRAME_FIT === 'full') {
-        sets.push({ video: { width: { ideal: 1280 }, height: { ideal: 960 }, aspectRatio: { ideal: 4 / 3 }, ...fm } });
+    /**
+     * Разрешение на скорость распознавания почти не влияет: оно идёт в воркере, а MediaPipe всё равно
+     * уменьшает кадр до 256×256. Раньше на Android было 640×480 (распознавание шло в главном потоке) —
+     * картинка выглядела мыльной. Частоту ограничиваем 30 кадр/с: больше распознаванию не нужно.
+     */
+    const fps = trackTuning.android ? { frameRate: { ideal: 30, max: 30 } } : {};
+    if (FRAME_PREFER_4_3) {
+        sets.push({ video: { width: { ideal: 1280 }, height: { ideal: 960 }, aspectRatio: { ideal: 4 / 3 }, ...fps, ...fm } });
     }
     sets.push(
-        { video: { width: { ideal: 1280 }, height: { ideal: 720 }, ...fm } },
-        { video: { width: { ideal: 640 }, height: { ideal: 480 }, ...fm } },
+        { video: { width: { ideal: 1280 }, height: { ideal: 720 }, ...fps, ...fm } },
+        { video: { width: { ideal: 640 }, height: { ideal: 480 }, ...fps, ...fm } },
         { video: fm },
         { video: true }
     );
@@ -2189,6 +2207,7 @@ function cameraConstraintSets(facing) {
 
 /** Самый широкий зум (меньше 1 — широкоугольный режим), если браузер даёт им управлять */
 async function applyWidestZoom(track) {
+    if (!CAMERA_WIDEST_ZOOM) return null;
     try {
         const caps = track.getCapabilities?.();
         if (!caps?.zoom || !Number.isFinite(caps.zoom.min)) return null;
@@ -2252,10 +2271,13 @@ async function setupWebcam(facing = cameraFacing) {
                 }
             }
             const zoom = await applyWidestZoom(track);
+            const camFps = track.getSettings?.().frameRate;
             cameraInfo = `${facing} «${track.label || '?'}» ${video.videoWidth}×${video.videoHeight}${
-                zoom != null ? `, zoom ${zoom}` : ''
-            }`;
-            console.info(`[NeonNinjaCat] камера: ${cameraInfo}, кадр на экране: ${FRAME_FIT}`);
+                camFps ? ` @${Math.round(camFps)}fps` : ''
+            }${zoom != null ? `, zoom ${zoom}` : CAMERA_WIDEST_ZOOM ? '' : ', zoom не трогали'}`;
+            console.info(
+                `[NeonNinjaCat] камера: ${cameraInfo}, кадр: ${FRAME_ZOOM === Infinity ? 'на весь экран' : `×${FRAME_ZOOM}`}`
+            );
             resizeCanvas();
             return;
         } catch (e) {

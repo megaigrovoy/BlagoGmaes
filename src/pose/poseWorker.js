@@ -34,6 +34,25 @@ self.import = async (url) => {
 self.custom_dbg = (...args) => console.warn(...args);
 
 let landmarker = null;
+let activeDelegate = '';
+
+/**
+ * На CPU-делегате кадр перед моделью нужно прочитать в память, и цена растёт с разрешением
+ * (1280×960 против 640×480 — примерно +25% ко времени позы), хотя модель всё равно получает 256×256.
+ * Поэтому для CPU кадр сначала уменьшаем; на экране он остаётся в полном разрешении.
+ */
+const CPU_DETECT_MAX_WIDTH = 640;
+
+async function detectInput(frame) {
+    const w = frame.displayWidth ?? frame.width;
+    const h = frame.displayHeight ?? frame.height;
+    if (activeDelegate !== 'CPU' || w <= CPU_DETECT_MAX_WIDTH) return null;
+    return createImageBitmap(frame, {
+        resizeWidth: CPU_DETECT_MAX_WIDTH,
+        resizeHeight: Math.round((CPU_DETECT_MAX_WIDTH * h) / w),
+        resizeQuality: 'low'
+    });
+}
 let thumbCanvas = null;
 let thumbCtx = null;
 
@@ -83,15 +102,18 @@ self.onmessage = async (ev) => {
     if (msg.type === 'init') {
         try {
             const delegate = await init(msg);
+            activeDelegate = delegate;
             self.postMessage({ type: 'ready', delegate });
         } catch (e) {
             self.postMessage({ type: 'error', message: String(e?.message || e), during: 'init' });
         }
     } else if (msg.type === 'frame') {
         const bitmap = msg.bitmap;
+        let small = null;
         try {
             const t0 = performance.now();
-            const result = landmarker.detectForVideo(bitmap, msg.ts);
+            small = await detectInput(bitmap);
+            const result = landmarker.detectForVideo(small ?? bitmap, msg.ts);
             const landmarks = packLandmarks(result);
             const thumb = landmarks.length ? makeThumb(bitmap, msg.thumbWidth) : null;
             self.postMessage(
@@ -101,6 +123,7 @@ self.onmessage = async (ev) => {
         } catch (e) {
             self.postMessage({ type: 'error', message: String(e?.message || e), during: 'frame', ts: msg.ts });
         } finally {
+            small?.close();
             bitmap.close();
         }
     } else if (msg.type === 'config') {
