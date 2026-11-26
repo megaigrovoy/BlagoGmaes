@@ -898,6 +898,63 @@ canvas {
   100% { transform: scale(1); }
 }
 
+/* --- iPhone: как открыть игру на весь экран --- */
+.a2hs-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(5, 6, 12, 0.78);
+}
+
+.a2hs-overlay.is-hidden {
+  display: none;
+}
+
+.a2hs-card {
+  max-width: 24rem;
+  padding: 1.2rem 1.3rem 1rem;
+  border-radius: 16px;
+  border: 1px solid rgba(0, 243, 255, 0.45);
+  background: linear-gradient(165deg, rgba(12, 18, 32, 0.98) 0%, rgba(8, 8, 14, 0.98) 100%);
+  box-shadow: 0 0 24px rgba(0, 243, 255, 0.2);
+  color: #fff;
+}
+
+.a2hs-title {
+  margin: 0 0 0.7rem;
+  font-size: 1.2rem;
+  color: var(--neon-cyan);
+  text-align: center;
+}
+
+.a2hs-steps {
+  margin: 0 0 1rem;
+  padding-left: 1.3rem;
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
+.a2hs-steps li + li {
+  margin-top: 0.45rem;
+}
+
+.a2hs-icon {
+  display: inline-block;
+  padding: 0 0.3rem;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-radius: 5px;
+  font-size: 0.85em;
+}
+
+.a2hs-close {
+  display: block;
+  width: 100%;
+}
+
 /* --- Подсказка о положении перед камерой --- */
 .position-hint {
   position: absolute;

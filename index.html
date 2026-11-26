@@ -11,7 +11,8 @@
     <meta name="apple-mobile-web-app-title" content="NeonNinja" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="apple-touch-icon" href="/neoncat-icon.webp" />
+    <!-- iOS берёт иконку «На экран Домой» только из PNG (webp игнорирует и делает скриншот страницы) -->
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title>NeonNinjaCat</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -41,6 +42,13 @@
           <button type="button" id="btn-back-menu" class="btn-menu btn-back-menu"></button>
         </div>
         <div id="position-hint" class="position-hint is-hidden" role="status" aria-live="polite"></div>
+        <div id="a2hs-overlay" class="a2hs-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="a2hs-title">
+          <div class="a2hs-card">
+            <h3 id="a2hs-title" class="a2hs-title"></h3>
+            <ol id="a2hs-steps" class="a2hs-steps"></ol>
+            <button type="button" id="a2hs-close" class="btn-menu a2hs-close"></button>
+          </div>
+        </div>
         <div id="main-menu" class="menu-overlay is-hidden">
           <div class="menu-panel">
             <img src="/src/assets/neoncat.webp" alt="NeonNinjaCat" class="menu-hero-img" width="480" height="480" />

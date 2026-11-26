@@ -2,6 +2,7 @@ import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { RtmPoseClient } from './src/rtm/client.js';
 import { FRUIT_STEM_BY_EMOJI, HINTS, LETTERS, VOICE_LANGS, WORDS, voiceKey } from './src/voice/lines.js';
 import { PlayerTracker } from './src/tracking/playerTracker.js';
+import { PoseWorkerClient } from './src/pose/poseWorkerClient.js';
 import { PositionHintScheduler, evaluatePlayerPosition } from './src/tracking/positionHints.js';
 
 /** Совпадает с dependencies в package.json — не @latest, стабильнее кэш CDN */
@@ -103,6 +104,17 @@ function detectTrackTuning() {
     };
 }
 const trackTuning = detectTrackTuning();
+
+/**
+ * Облегчённые эффекты на телефонах: без размытых теней у частиц (shadowBlur на каждый из ~60 элементов
+ * удара — главный расход отрисовки) и не чаще 60 кадров/с на экранах 90–120 Гц.
+ * Переопределение: ?fx=low | ?fx=high
+ */
+const LOW_FX = URL_PARAMS.get('fx') === 'low' || (URL_PARAMS.get('fx') !== 'high' && trackTuning.mobile);
+const RENDER_FRAME_MS = 1000 / 60;
+/** Накопленное время с последнего отрисованного кадра (для ограничения 60 кадр/с) */
+let renderBudgetMs = 0;
+let lastRafMs = 0;
 
 /** Звуки резов */
 let soundEffectsEnabled = true;
@@ -442,15 +454,29 @@ function currentLevelSfxUrls(cfg) {
     return urls.filter(Boolean);
 }
 
-/** Все sfx, но с текущим языком первым — фоновой прогрев на загрузке */
-function allSfxUrlsCurrentLangFirst() {
-    const others = VOICE_LANGS.filter((l) => l !== uiLang).flatMap(voiceUrlsOfLang);
-    return [...new Set([...SLICE_SFX_FALLBACK_POOL, ...voiceUrlsOfLang(uiLang), ...others])].filter(Boolean);
+/**
+ * Фоновой прогрев на загрузке: срезы + озвучка ТОЛЬКО текущего языка, без слов (их греет режим слов).
+ * Раньше декодировались все ~430 файлов трёх языков — в памяти это 80–160 МБ PCM; на телефонах
+ * давление на память и паузы сборщика мусора давали фризы.
+ */
+function essentialSfxUrls(lang) {
+    const cats = VOICE_URLS[lang] ?? {};
+    const voice = Object.entries(cats)
+        .filter(([category]) => category !== 'words')
+        .flatMap(([, map]) => Object.values(map));
+    return [...new Set([...SLICE_SFX_FALLBACK_POOL, ...voice])].filter(Boolean);
+}
+
+/** Освободить декодированную озвучку других языков (после смены языка) */
+function evictVoiceBuffersExcept(lang) {
+    for (const other of VOICE_LANGS) {
+        if (other === lang) continue;
+        for (const u of voiceUrlsOfLang(other)) sfxAudioBufferByUrl.delete(u);
+    }
 }
 
 function warmSfxAudioBuffersYielding() {
-    /** Срезы и звуки текущего языка — первыми; общий список идёт скромной параллелью, чтобы не дёргать загрузку */
-    void warmSfxBuffers(allSfxUrlsCurrentLangFirst(), 4);
+    void warmSfxBuffers(essentialSfxUrls(uiLang), 3);
 }
 
 /** Ранняя загрузка/декод mp3 — иначе первый рез/озвучка на проде ждёт сеть/декодер */
@@ -1204,6 +1230,10 @@ const I18N = {
         fullscreenExit: 'Свернуть',
         fullscreenEnterAria: 'Развернуть на весь экран',
         fullscreenExitAria: 'Выйти из полноэкранного режима',
+        a2hsTitle: 'Игра на весь экран',
+        a2hsSteps:
+            '<li>Нажмите <b>«Поделиться»</b> <span class="a2hs-icon">⬆︎</span> внизу экрана Safari</li><li>Выберите <b>«На экран „Домой“»</b></li><li>Откройте игру с иконки на экране «Домой» — она запустится на весь экран</li>',
+        a2hsClose: 'Понятно',
         backToMenu: 'Меню',
         loadingModels: 'Загрузка моделей…',
         errorTitle: 'Не удалось запустить игру.',
@@ -1261,6 +1291,10 @@ const I18N = {
         fullscreenExit: 'Exit fullscreen',
         fullscreenEnterAria: 'Enter fullscreen',
         fullscreenExitAria: 'Exit fullscreen',
+        a2hsTitle: 'Play in full screen',
+        a2hsSteps:
+            '<li>Tap <b>Share</b> <span class="a2hs-icon">⬆︎</span> at the bottom of Safari</li><li>Choose <b>Add to Home Screen</b></li><li>Open the game from the Home Screen icon — it starts in full screen</li>',
+        a2hsClose: 'Got it',
         backToMenu: 'Menu',
         loadingModels: 'Loading models…',
         errorTitle: 'Could not start the game.',
@@ -1316,6 +1350,10 @@ const I18N = {
         fullscreenExit: 'Έξοδος από πλήρη οθόνη',
         fullscreenEnterAria: 'Πλήρης οθόνη',
         fullscreenExitAria: 'Έξοδος από πλήρη οθόνη',
+        a2hsTitle: 'Παιχνίδι σε πλήρη οθόνη',
+        a2hsSteps:
+            '<li>Πάτησε <b>Κοινοποίηση</b> <span class="a2hs-icon">⬆︎</span> κάτω στο Safari</li><li>Διάλεξε <b>Προσθήκη στην οθόνη Αφετηρίας</b></li><li>Άνοιξε το παιχνίδι από το εικονίδιο — θα ξεκινήσει σε πλήρη οθόνη</li>',
+        a2hsClose: 'Εντάξει',
         backToMenu: 'Μενού',
         loadingModels: 'Φόρτωση μοντέλων…',
         errorTitle: 'Το παιχνίδι δεν μπόρεσε να ξεκινήσει.',
@@ -1413,7 +1451,12 @@ function buildLevelGrid() {
 
 function setUiLang(lang) {
     if (!VOICE_LANGS.includes(lang)) return;
+    const changed = lang !== uiLang;
     uiLang = lang;
+    if (changed) {
+        evictVoiceBuffersExcept(lang);
+        if (soundEffectsEnabled && window.__ninjaAudioCtx) warmSfxAudioBuffersYielding();
+    }
     localStorage.setItem(STORAGE_UI_LANG, lang);
     document.documentElement.lang = lang;
     applyUiTranslations();
@@ -1570,6 +1613,27 @@ const gameContainer = document.getElementById('game-container');
 const btnFullscreen = document.getElementById('btn-fullscreen');
 const btnFullscreenLabel = btnFullscreen?.querySelector('.btn-fullscreen-label');
 
+/** iPhone/iPod: Fullscreen API веб-страницам не дают — только запуск с экрана «Домой» (standalone) */
+const IS_IOS_PHONE = /iPhone|iPod/i.test(navigator.userAgent || '');
+
+function isStandaloneApp() {
+    return navigator.standalone === true || !!window.matchMedia?.('(display-mode: standalone), (display-mode: fullscreen)').matches;
+}
+
+const addToHomeOverlay = document.getElementById('a2hs-overlay');
+
+function showAddToHomeHint(show) {
+    if (!addToHomeOverlay) return;
+    addToHomeOverlay.classList.toggle('is-hidden', !show);
+    if (show) {
+        document.getElementById('a2hs-title').textContent = t('a2hsTitle');
+        document.getElementById('a2hs-steps').innerHTML = t('a2hsSteps');
+        document.getElementById('a2hs-close').textContent = t('a2hsClose');
+    }
+}
+
+addToHomeOverlay?.addEventListener('click', () => showAddToHomeHint(false));
+
 function isFullscreenSupported() {
     const el = gameContainer || document.documentElement;
     return !!(
@@ -1609,10 +1673,14 @@ function syncFullscreenButton() {
     btnFullscreen.setAttribute('aria-label', isFs ? t('fullscreenExitAria') : t('fullscreenEnterAria'));
 }
 
+/** На iPhone без API показываем кнопку, если игра открыта не с экрана «Домой»: по нажатию — инструкция */
+const fullscreenViaHomeScreen = !isFullscreenSupported() && IS_IOS_PHONE && !isStandaloneApp();
+
 if (btnFullscreen) {
-    if (isFullscreenSupported()) btnFullscreen.hidden = false;
+    if (isFullscreenSupported() || fullscreenViaHomeScreen) btnFullscreen.hidden = false;
     btnFullscreen.addEventListener('click', () => {
-        if (getCurrentFullscreenElement()) void exitFullscreen();
+        if (fullscreenViaHomeScreen) showAddToHomeHint(true);
+        else if (getCurrentFullscreenElement()) void exitFullscreen();
         else void enterFullscreen();
     });
     document.addEventListener('fullscreenchange', syncFullscreenButton);
@@ -1686,6 +1754,58 @@ function syncPlayerCountRadios() {
  * Модель BlazePose: на ПК — full (точнее точки, устойчивее при перекрытиях), на телефонах — lite
  * (там CPU-делегат, full слишком тяжёлая). Переопределение: ?model=lite|full|heavy
  */
+function poseModelUrl(variant) {
+    return `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${variant}/float16/latest/pose_landmarker_${variant}.task`;
+}
+
+/**
+ * GPU — везде, кроме Android: там GPU-делегат на части устройств (Adreno/Samsung) путает
+ * ориентацию кадра и стороны тела (mobile-tracking-fix.md). iPhone раньше тоже попадал под CPU,
+ * хотя у него этой проблемы нет — как у iPad.
+ */
+function poseDelegateOrder() {
+    return trackTuning.android ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
+}
+
+function poseLandmarkerOptions() {
+    return {
+        numPoses: playerModeCount === 1 ? 1 : 2,
+        /** Мягче пороги: при частичном перекрытии игрок не теряется; дубли и выбросы отсекает трекер игроков */
+        minPoseDetectionConfidence: 0.4,
+        minPosePresenceConfidence: trackTuning.mobile ? 0.3 : 0.4,
+        minTrackingConfidence: trackTuning.mobile ? 0.3 : 0.4
+    };
+}
+
+/** Распознавание поз в Web Worker (src/pose/) — главный поток не ждёт модель. ?poseWorker=0 — по-старому */
+let poseWorkerClient = null;
+
+async function initPoseWorker() {
+    if (URL_PARAMS.get('poseWorker') === '0' || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') {
+        return false;
+    }
+    const client = new PoseWorkerClient();
+    try {
+        const variant = poseModelVariant();
+        await client.init({
+            wasmBase: getMediapipeWasmUrl(),
+            modelUrl: poseModelUrl(variant),
+            delegates: poseDelegateOrder(),
+            options: poseLandmarkerOptions()
+        });
+        poseWorkerClient = client;
+        mediapipePoseDelegate = client.delegate;
+        console.info(
+            `[MediaPipe] pose в воркере: ${client.delegate}, model=${variant}, numPoses=${playerModeCount === 1 ? 1 : 2}, mobile=${trackTuning.mobile}, lowFx=${LOW_FX}`
+        );
+        return true;
+    } catch (e) {
+        console.warn('[MediaPipe] воркер не поднялся — распознавание в главном потоке:', e);
+        client.close();
+        return false;
+    }
+}
+
 function poseModelVariant() {
     const forced = URL_PARAMS.get('model');
     if (forced === 'lite' || forced === 'full' || forced === 'heavy') return forced;
@@ -1701,19 +1821,12 @@ async function createPoseLandmarkerInstance() {
     const np = playerModeCount === 1 ? 1 : 2;
     const variant = poseModelVariant();
     const poseOpts = (delegate) => ({
-        baseOptions: {
-            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${variant}/float16/latest/pose_landmarker_${variant}.task`,
-            delegate
-        },
+        baseOptions: { modelAssetPath: poseModelUrl(variant), delegate },
         runningMode: 'VIDEO',
-        numPoses: np,
-        /** Мягче пороги: при частичном перекрытии игрок не теряется; дубли и выбросы отсекает updatePlayerTracks */
-        minPoseDetectionConfidence: 0.4,
-        minPosePresenceConfidence: trackTuning.mobile ? 0.3 : 0.4,
-        minTrackingConfidence: trackTuning.mobile ? 0.3 : 0.4
+        ...poseLandmarkerOptions()
     });
 
-    const delegateOrder = trackTuning.mobile ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
+    const delegateOrder = poseDelegateOrder();
     let lastErr;
     for (const delegate of delegateOrder) {
         try {
@@ -1745,6 +1858,13 @@ function resetPoseDisplayState() {
 }
 
 async function recreatePoseLandmarker() {
+    if (poseWorkerClient) {
+        poseWorkerClient.setOptions({ numPoses: playerModeCount === 1 ? 1 : 2 });
+        poseWorkerClient.reset();
+        lastVideoTime = -1;
+        resetPoseDisplayState();
+        return;
+    }
     if (rtmClient) {
         rtmClient.setMaxPlayers(playerModeCount === 1 ? 1 : 2);
         rtmClient.reset();
@@ -1989,7 +2109,7 @@ async function initializeRtmPose() {
 }
 
 async function initializeModels() {
-    if (poseBackend === 'rtm' && (await initializeRtmPose())) {
+    if ((poseBackend === 'rtm' && (await initializeRtmPose())) || (poseBackend !== 'rtm' && (await initPoseWorker()))) {
         preloadGameAudio();
         loadingElement.classList.remove('visible');
         showMainMenu();
@@ -2572,19 +2692,20 @@ class SliceBurst {
         ctx.rotate(this.rot);
         const rays = 14;
         ctx.globalAlpha = t * 0.95;
+        ctx.strokeStyle = this.color;
+        ctx.lineWidth = 2.2;
+        ctx.shadowBlur = LOW_FX ? 0 : 16;
+        ctx.shadowColor = '#00f3ff';
+        /** Все лучи — один путь: тень считается один раз */
+        ctx.beginPath();
+        const inner = 10 + u * 28;
+        const outer = 32 + u * 120;
         for (let r = 0; r < rays; r++) {
             const a = (r / rays) * Math.PI * 2;
-            ctx.strokeStyle = this.color;
-            ctx.lineWidth = 2.2;
-            ctx.shadowBlur = 16;
-            ctx.shadowColor = '#00f3ff';
-            ctx.beginPath();
-            const inner = 10 + u * 28;
-            const outer = 32 + u * 120;
             ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
             ctx.lineTo(Math.cos(a) * outer, Math.sin(a) * outer);
-            ctx.stroke();
         }
+        ctx.stroke();
         ctx.shadowBlur = 0;
         ctx.globalAlpha = t * 0.55;
         ctx.strokeStyle = '#ffffff';
@@ -2639,7 +2760,7 @@ class Particle {
             ctx.globalAlpha = a;
             ctx.strokeStyle = this.color;
             ctx.lineWidth = 2.8;
-            ctx.shadowBlur = 12;
+            ctx.shadowBlur = LOW_FX ? 0 : 12;
             ctx.shadowColor = '#ffffff';
             const L = this.sparkLen * (0.4 + 0.6 * a);
             ctx.beginPath();
@@ -2663,7 +2784,7 @@ class Particle {
         ctx.beginPath();
         ctx.arc(this.x, this.y, rad, 0, Math.PI * 2);
         ctx.fill();
-        ctx.shadowBlur = 10;
+        ctx.shadowBlur = LOW_FX ? 0 : 10;
         ctx.shadowColor = this.color;
         ctx.globalAlpha = a * 0.5;
         ctx.beginPath();
@@ -2825,8 +2946,15 @@ const APPEARANCE_FRAME_WIDTH = 96;
 let appearanceCanvas = null;
 let appearanceCtx = null;
 
+/** Чтение пикселей видео в главном потоке дорогое — не чаще ~7 раз/с (только путь без воркера) */
+const APPEARANCE_CAPTURE_MIN_MS = 140;
+let lastAppearanceCaptureMs = -Infinity;
+
 function captureAppearanceFrame() {
     if (playerModeCount === 1 || !video.videoWidth) return null;
+    const nowMs = performance.now();
+    if (nowMs - lastAppearanceCaptureMs < APPEARANCE_CAPTURE_MIN_MS) return null;
+    lastAppearanceCaptureMs = nowMs;
     const h = Math.max(1, Math.round((APPEARANCE_FRAME_WIDTH * video.videoHeight) / video.videoWidth));
     if (!appearanceCanvas || appearanceCanvas.height !== h) {
         appearanceCanvas = document.createElement('canvas');
@@ -2850,11 +2978,14 @@ function resetPlayerTracks() {
 /** ?debug=track — журнал трекера в window.__trackLog (для автотестов и разбора перестановок) */
 const DEBUG_TRACK_LOG = URL_PARAMS.get('debug') === 'track' ? (window.__trackLog = []) : null;
 
-/** Кадр камеры → стабильный список [{ lm, key, predicted }] */
-function updatePlayerTracks(rawPersons, nowMs) {
+/**
+ * Кадр камеры → стабильный список [{ lm, key, predicted }].
+ * frame — уменьшенный кадр от воркера; без него (путь в главном потоке) снимаем сами.
+ */
+function updatePlayerTracks(rawPersons, nowMs, frame) {
     const persons = playerTracker.update(rawPersons, nowMs, {
         maxPlayers: playerModeCount === 1 ? 1 : 2,
-        frame: rawPersons?.length ? captureAppearanceFrame() : null
+        frame: frame !== undefined ? frame : rawPersons?.length ? captureAppearanceFrame() : null
     });
     predictedPoseKeys.clear();
     for (const p of persons) if (p.predicted) predictedPoseKeys.add(p.key);
@@ -3094,11 +3225,16 @@ function poseSmoothstep(t) {
 }
 
 /** Сглаживание только на новом кадре камеры; prev/target — для интерполяции на rAF */
-function commitPoseTargetsFromFrame(orderedPersons, nowMs) {
+/** frameTsMsIn — время кадра камеры, по которому получена поза (результат воркера приходит позже) */
+function commitPoseTargetsFromFrame(orderedPersons, nowMs, frameTsMsIn) {
     const activeKeys = new Set();
     displayPersonOrder.length = 0;
 
-    const frameTsMs = Number.isFinite(video.currentTime) ? video.currentTime * 1000 : nowMs;
+    const frameTsMs = Number.isFinite(frameTsMsIn)
+        ? frameTsMsIn
+        : Number.isFinite(video.currentTime)
+        ? video.currentTime * 1000
+        : nowMs;
     if (poseFrameTsCurr >= 0 && frameTsMs > poseFrameTsCurr) {
         poseFrameIntervalMs = Math.max(16, Math.min(120, frameTsMs - poseFrameTsCurr));
     }
@@ -3233,9 +3369,20 @@ function gameLoop(nowTime) {
         return;
     }
 
+    if (!nowTime) nowTime = performance.now();
+    /** Телефоны: не чаще 60 кадр/с (на 90 Гц — 2 из 3 кадров, на 120 Гц — каждый второй) */
+    if (LOW_FX) {
+        renderBudgetMs += lastRafMs ? Math.min(100, nowTime - lastRafMs) : RENDER_FRAME_MS;
+        lastRafMs = nowTime;
+        if (renderBudgetMs < RENDER_FRAME_MS - 1) {
+            requestAnimationFrame(gameLoop);
+            return;
+        }
+        renderBudgetMs = Math.min(RENDER_FRAME_MS, renderBudgetMs - RENDER_FRAME_MS);
+    }
+
     const levelCfg = getCurrentLevelConfig();
 
-    if (!nowTime) nowTime = performance.now();
     let dt = (nowTime - lastFrameTime) / (1000 / 60); // Normalize to 60fps
     if (dt > 3) dt = 3; // Cap lag spikes
     if (dt < 0) dt = 0; // Prevent reverse time
@@ -3255,6 +3402,22 @@ function gameLoop(nowTime) {
             for (const p of rtmPersons) if (p.predicted) predictedPoseKeys.add(p.key);
             commitPoseTargetsFromFrame(rtmPersons, nowTime);
             updatePositionHints(rtmPersons, nowTime);
+        }
+    } else if (poseWorkerClient) {
+        /** Распознавание в воркере: кадр уходит, когда воркер свободен; результат забираем, когда готов */
+        if (lastVideoTime !== video.currentTime) {
+            let frameTsMs = Number.isFinite(video.currentTime) ? video.currentTime * 1000 : startTimeMs;
+            if (frameTsMs <= lastDetectTsMs) frameTsMs = lastDetectTsMs + 1;
+            if (poseWorkerClient.submit(video, frameTsMs, playerModeCount > 1)) {
+                lastVideoTime = video.currentTime;
+                lastDetectTsMs = frameTsMs;
+            }
+        }
+        const poseRes = poseWorkerClient.takeResult();
+        if (poseRes) {
+            const trackedPersons = updatePlayerTracks(poseRes.landmarks, nowTime, poseRes.thumb ?? null);
+            commitPoseTargetsFromFrame(trackedPersons, nowTime, poseRes.ts);
+            updatePositionHints(trackedPersons, nowTime);
         }
     } else if (lastVideoTime !== video.currentTime) {
         lastVideoTime = video.currentTime;
@@ -3332,8 +3495,10 @@ function gameLoop(nowTime) {
             canvasCtx.shadowColor = 'rgba(0, 243, 255, 1)';
             canvasCtx.shadowBlur = 15;
             
+            /** Все кости — один путь и один stroke: тень (glow) считается один раз, а не на каждую линию */
+            canvasCtx.beginPath();
             for (const connection of POSE_CONNECTIONS) {
-                // Skip drawing face lines to replace them with Ninja Mask 
+                // Skip drawing face lines to replace them with Ninja Mask
                 if (connection.start <= 10 && connection.end <= 10) continue;
                 const pa = landmarks[connection.start];
                 const pb = landmarks[connection.end];
@@ -3348,11 +3513,11 @@ function gameLoop(nowTime) {
 
                 const a = getScreenPoint(pa);
                 const b = getScreenPoint(pb);
-                canvasCtx.beginPath();
                 canvasCtx.moveTo(a.x, a.y);
                 canvasCtx.lineTo(b.x, b.y);
-                canvasCtx.stroke();
             }
+            canvasCtx.lineCap = 'round';
+            canvasCtx.stroke();
             canvasCtx.shadowBlur = 0; // reset glow
 
             // Draw Ninja Mask using face landmarks (0 to 10)
@@ -3790,6 +3955,8 @@ function gameLoop(nowTime) {
             console.info(
                 `[perf] среднее за кадр ${avg.toFixed(1)} ms (n=${perfFrameCount}). >22 ms — риск фризов; вкладка Performance.`
             );
+            const workerLine = poseWorkerClient?.takeStatsLine();
+            if (workerLine) console.info(`[perf] ${workerLine}`);
             const rtmLine = rtmClient?.takeStatsLine();
             if (rtmLine) console.info(`[perf] RTM (${rtmClient.backend}): ${rtmLine}`);
             perfFrameSumMs = 0;
