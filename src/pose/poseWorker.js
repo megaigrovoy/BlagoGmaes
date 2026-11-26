@@ -6,7 +6,10 @@
  * игровой цикл лишь забирает готовый результат.
  *
  * Протокол:
- *   → { type:'init', wasmBase, modelUrl, delegates:['GPU','CPU'], options }   ← { type:'ready', delegate } | { type:'error' }
+ *   → { type:'init', wasmBase, modelUrl, gpuModelUrl?, delegates:['GPU','CPU'] | ['AUTO'], options }
+ *                                                ← { type:'ready', delegate } | { type:'error' }
+ *     AUTO (Android): работаем на CPU и параллельно проверяем GPU на тех же кадрах; если GPU быстрее и
+ *     даёт те же точки — переключаемся на него  ← { type:'delegate', delegate, reason }
  *   → { type:'frame', bitmap, ts, thumbWidth }   ← { type:'result', ts, landmarks, thumb, ms }
  *     bitmap — ImageBitmap или VideoFrame (Chrome/Android: без копирования кадра)
  *   → { type:'config', options }                 (setOptions, например numPoses)
@@ -78,10 +81,192 @@ function packLandmarks(result) {
     );
 }
 
+/**
+ * Автовыбор делегата (Android). GPU-делегат когда-то на Samsung/Adreno путал стороны тела и «дрожал»
+ * (кадр шёл в модель прямо из <video>). Теперь кадр приходит готовым VideoFrame/ImageBitmap, и бага может
+ * не быть — но проверяем на месте: первые кадры с человеком распознаём и на CPU, и на GPU и сравниваем.
+ */
+const CALIB_POINTS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26];
+const CALIB_PAIRS = [[11, 12], [13, 14], [15, 16], [23, 24], [25, 26]];
+/** Кадров с человеком для решения */
+const CALIB_FRAMES = 24;
+/** …из них лицом к камере (проверка перепутанных сторон) — без них GPU не принимаем */
+const CALIB_MIN_FRONTAL = 8;
+/** Не набрали нужные кадры за это время (~20 с) — остаёмся на CPU */
+const CALIB_MAX_FRAMES = 600;
+/** Средняя разница точек GPU и CPU (доля кадра), с которой GPU считаем «тем же» (модели lite и full близки) */
+const CALIB_MAX_DIFF = 0.035;
+/** Допустимая доля кадров, где GPU перепутал левую и правую сторону */
+const CALIB_MAX_SWAP_RATE = 0.1;
+/** GPU должен быть заметно быстрее, иначе нет смысла переключаться */
+const CALIB_MIN_SPEEDUP = 1.25;
+
+let vision = null;
+let gpuCandidate = null;
+let calib = null;
+/** После выбора GPU — перейти на более точную модель (full), она GPU по силам */
+let upgradeModel = null;
+let currentOptions = null;
+
+async function upgradeGpuModel() {
+    const up = upgradeModel;
+    upgradeModel = null;
+    if (!up) return;
+    try {
+        const better = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: up.url, delegate: 'GPU' },
+            runningMode: 'VIDEO',
+            ...(currentOptions ?? up.options)
+        });
+        if (activeDelegate !== 'GPU') {
+            better.close();
+            return;
+        }
+        const old = landmarker;
+        landmarker = better;
+        old.close();
+        self.postMessage({ type: 'delegate', delegate: 'GPU', reason: 'модель full на GPU' });
+    } catch (e) {
+        console.warn('[pose-worker] full на GPU не поднялась, остаёмся на lite:', e);
+    }
+}
+
+function poseDiff(a, b) {
+    let sum = 0;
+    let n = 0;
+    for (const i of CALIB_POINTS) {
+        const p = a[i];
+        const q = b[i];
+        if (!p || !q || (p.visibility ?? 0) < 0.5 || (q.visibility ?? 0) < 0.5) continue;
+        sum += Math.hypot(p.x - q.x, p.y - q.y);
+        n++;
+    }
+    return n >= 4 ? sum / n : null;
+}
+
+/**
+ * Человек стоит лицом к камере: плечи широкие относительно корпуса. У повёрнутого боком левое/правое
+ * неоднозначны и честно расходятся даже между разными запусками — такие кадры для проверки сторон не берём.
+ */
+function isFrontal(pose) {
+    const ls = pose[11];
+    const rs = pose[12];
+    const lh = pose[23];
+    const rh = pose[24];
+    if (!ls || !rs || !lh || !rh) return false;
+    const shoulderW = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+    const torsoH = Math.hypot((ls.x + rs.x - lh.x - rh.x) / 2, (ls.y + rs.y - lh.y - rh.y) / 2);
+    return torsoH > 0 && shoulderW > 0.45 * torsoH;
+}
+
+/** GPU поставил левую точку туда, где у CPU правая (по большинству пар); null — кадр не годится */
+function poseSwapped(cpu, gpu) {
+    if (!isFrontal(cpu)) return null;
+    let swapped = 0;
+    let total = 0;
+    for (const [l, r] of CALIB_PAIRS) {
+        const cl = cpu[l];
+        const cr = cpu[r];
+        const gl = gpu[l];
+        const gr = gpu[r];
+        if (!cl || !cr || !gl || !gr) continue;
+        if (Math.hypot(cl.x - cr.x, cl.y - cr.y) < 0.03) continue; // точки слишком близко — не различить
+        total++;
+        const straight = Math.hypot(cl.x - gl.x, cl.y - gl.y) + Math.hypot(cr.x - gr.x, cr.y - gr.y);
+        const crossed = Math.hypot(cl.x - gr.x, cl.y - gr.y) + Math.hypot(cr.x - gl.x, cr.y - gl.y);
+        if (crossed < straight) swapped++;
+    }
+    return total >= 2 ? swapped / total > 0.5 : null;
+}
+
+async function startGpuCandidate(msg) {
+    try {
+        // Проверка — на той же модели, что у CPU: разные модели честно расходятся в точках
+        gpuCandidate = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: msg.modelUrl, delegate: 'GPU' },
+            runningMode: 'VIDEO',
+            ...msg.options
+        });
+        calib = { frames: 0, seen: 0, diffs: [], swaps: 0, swapChecked: 0, cpuMs: 0, gpuMs: 0 };
+        upgradeModel = msg.gpuModelUrl && msg.gpuModelUrl !== msg.modelUrl ? { url: msg.gpuModelUrl, options: msg.options } : null;
+    } catch (e) {
+        gpuCandidate = null;
+        self.postMessage({ type: 'delegate', delegate: 'CPU', reason: `GPU не поднялся: ${e?.message || e}` });
+    }
+}
+
+function finishCalibration(useGpu, reason) {
+    if (useGpu) {
+        landmarker.close();
+        landmarker = gpuCandidate;
+        activeDelegate = 'GPU';
+    } else {
+        gpuCandidate.close();
+    }
+    gpuCandidate = null;
+    calib = null;
+    self.postMessage({ type: 'delegate', delegate: activeDelegate, reason });
+    if (useGpu) void upgradeGpuModel();
+    else upgradeModel = null;
+}
+
+/** Тот же кадр — на GPU-кандидате; сравнение с результатом CPU */
+function calibrate(bitmap, ts, cpuLandmarks, cpuMs) {
+    const t0 = performance.now();
+    const gpuLandmarks = packLandmarks(gpuCandidate.detectForVideo(bitmap, ts));
+    const gpuMs = performance.now() - t0;
+    calib.seen++;
+    if (cpuLandmarks.length && gpuLandmarks.length) {
+        // Каждой позе CPU — ближайшая поза GPU (порядок поз у делегатов может отличаться)
+        let best = null;
+        let bestGpu = null;
+        for (const g of gpuLandmarks) {
+            const d = poseDiff(cpuLandmarks[0], g);
+            if (d != null && (best == null || d < best)) {
+                best = d;
+                bestGpu = g;
+            }
+        }
+        if (best != null) {
+            calib.frames++;
+            calib.diffs.push(best);
+            const swapped = poseSwapped(cpuLandmarks[0], bestGpu);
+            if (swapped != null) {
+                calib.swapChecked++;
+                if (swapped) calib.swaps++;
+            }
+            // Первые кадры GPU прогревается (компиляция шейдеров) — время не считаем
+            if (calib.frames > 4) {
+                calib.cpuMs += cpuMs;
+                calib.gpuMs += gpuMs;
+            }
+        }
+    }
+    if (calib.frames >= CALIB_FRAMES && calib.swapChecked >= CALIB_MIN_FRONTAL) {
+        const sorted = calib.diffs.slice().sort((a, b) => a - b);
+        const median = sorted[Math.floor(sorted.length / 2)];
+        const swapRate = calib.swapChecked ? calib.swaps / calib.swapChecked : 0;
+        const timed = calib.frames - 4;
+        const cpuAvg = calib.cpuMs / timed;
+        const gpuAvg = calib.gpuMs / timed;
+        const facts = `разница точек ${median.toFixed(3)}, перепутаны стороны в ${calib.swaps} из ${calib.swapChecked} кадров лицом к камере, CPU ${cpuAvg.toFixed(1)} ms, GPU ${gpuAvg.toFixed(1)} ms`;
+        if (median > CALIB_MAX_DIFF || swapRate > CALIB_MAX_SWAP_RATE) finishCalibration(false, `GPU неточен: ${facts}`);
+        else if (cpuAvg < gpuAvg * CALIB_MIN_SPEEDUP) finishCalibration(false, `GPU не быстрее: ${facts}`);
+        else finishCalibration(true, facts);
+    } else if (calib.seen >= CALIB_MAX_FRAMES) {
+        finishCalibration(
+            false,
+            `не дождались человека лицом к камере для проверки GPU (кадров с человеком ${calib.frames}, лицом ${calib.swapChecked})`
+        );
+    }
+}
+
 async function init(msg) {
-    const vision = await FilesetResolver.forVisionTasks(msg.wasmBase, true);
+    vision = await FilesetResolver.forVisionTasks(msg.wasmBase, true);
+    const auto = msg.delegates[0] === 'AUTO';
+    const delegates = auto ? ['CPU'] : msg.delegates;
     let lastErr;
-    for (const delegate of msg.delegates) {
+    for (const delegate of delegates) {
         try {
             landmarker = await PoseLandmarker.createFromOptions(vision, {
                 baseOptions: { modelAssetPath: msg.modelUrl, delegate },
@@ -104,6 +289,7 @@ self.onmessage = async (ev) => {
             const delegate = await init(msg);
             activeDelegate = delegate;
             self.postMessage({ type: 'ready', delegate });
+            if (msg.delegates[0] === 'AUTO' && delegate === 'CPU') void startGpuCandidate(msg);
         } catch (e) {
             self.postMessage({ type: 'error', message: String(e?.message || e), during: 'init' });
         }
@@ -115,9 +301,11 @@ self.onmessage = async (ev) => {
             small = await detectInput(bitmap);
             const result = landmarker.detectForVideo(small ?? bitmap, msg.ts);
             const landmarks = packLandmarks(result);
+            const detectMs = performance.now() - t0;
+            if (calib && gpuCandidate) calibrate(bitmap, msg.ts, landmarks, detectMs);
             const thumb = landmarks.length ? makeThumb(bitmap, msg.thumbWidth) : null;
             self.postMessage(
-                { type: 'result', ts: msg.ts, landmarks, thumb, ms: performance.now() - t0 },
+                { type: 'result', ts: msg.ts, landmarks, thumb, ms: detectMs },
                 thumb ? [thumb.data.buffer] : []
             );
         } catch (e) {
@@ -128,7 +316,9 @@ self.onmessage = async (ev) => {
         }
     } else if (msg.type === 'config') {
         try {
+            currentOptions = { ...(currentOptions ?? {}), ...msg.options };
             await landmarker?.setOptions(msg.options);
+            await gpuCandidate?.setOptions(msg.options);
         } catch (e) {
             console.warn('[pose-worker] setOptions:', e);
         }

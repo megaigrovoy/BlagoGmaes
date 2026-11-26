@@ -13,7 +13,6 @@ const STORAGE_MUSIC_OFF = 'neon-ninja-music-off';
 const STORAGE_PLAYER_COUNT = 'neon-ninja-player-count';
 const STORAGE_UI_LANG = 'neon-ninja-ui-lang';
 const STORAGE_OBJECT_SPEED = 'neon-ninja-object-speed';
-const STORAGE_CAMERA = 'neon-ninja-camera';
 
 /**
  * Скорость полёта предметов — множитель времени их физики (траектория та же, просто медленнее).
@@ -113,6 +112,11 @@ const trackTuning = detectTrackTuning();
  */
 const LOW_FX = URL_PARAMS.get('fx') === 'low' || (URL_PARAMS.get('fx') !== 'high' && trackTuning.mobile);
 const RENDER_FRAME_MS = 1000 / 60;
+/**
+ * Радиус свечения скелета и маски на Android — вдвое меньше: размытие (shadowBlur) — одна из самых
+ * дорогих операций canvas, а на Android-GPU заметно дороже, чем на iPhone.
+ */
+const GLOW_SCALE = trackTuning.android && URL_PARAMS.get('fx') !== 'high' ? 0.5 : 1;
 
 /**
  * Увеличение кадра камеры относительно «весь кадр виден» (вписан в экран с полосами):
@@ -137,10 +141,6 @@ const FRAME_PREFER_4_3 = FRAME_ZOOM < Infinity;
 /** ?zoom=0 — не трогать зум камеры (проверить, не он ли тормозит заднюю камеру на Android) */
 const CAMERA_WIDEST_ZOOM = URL_PARAMS.get('zoom') !== '0';
 
-/** front | back — какой камерой снимать игроков (back = самая широкая задняя, для игры с телевизором) */
-let cameraFacing = localStorage.getItem(STORAGE_CAMERA) === 'back' ? 'back' : 'front';
-/** Выбор камеры в меню — только на устройствах с сенсорным экраном (у ПК обычно одна камера) */
-const CAMERA_CHOICE_AVAILABLE = (navigator.maxTouchPoints || 0) > 0;
 /** Накопленное время с последнего отрисованного кадра (для ограничения 60 кадр/с) */
 let renderBudgetMs = 0;
 let lastRafMs = 0;
@@ -1280,10 +1280,6 @@ const I18N = {
         playersOneAria: 'Один игрок',
         playersTwoAria: 'Два игрока',
         speedLabel: 'Скорость',
-        cameraLabel: 'Камера',
-        camera_front: 'Фронтальная',
-        camera_back: 'Задняя широкая',
-        cameraBackHint: 'Задняя камера — для игры с телевизором: экран телефона смотрит от игроков.',
         speed_slow: 'Медленно',
         speed_normal: 'Обычно',
         speed_fast: 'Быстро',
@@ -1345,10 +1341,6 @@ const I18N = {
         playersOneAria: 'One player',
         playersTwoAria: 'Two players',
         speedLabel: 'Speed',
-        cameraLabel: 'Camera',
-        camera_front: 'Front',
-        camera_back: 'Back wide',
-        cameraBackHint: 'Back camera is for playing on a TV: the phone screen faces away from the players.',
         speed_slow: 'Slow',
         speed_normal: 'Normal',
         speed_fast: 'Fast',
@@ -1408,10 +1400,6 @@ const I18N = {
         playersOneAria: 'Ένας παίκτης',
         playersTwoAria: 'Δύο παίκτες',
         speedLabel: 'Ταχύτητα',
-        cameraLabel: 'Κάμερα',
-        camera_front: 'Μπροστινή',
-        camera_back: 'Πίσω ευρεία',
-        cameraBackHint: 'Η πίσω κάμερα είναι για παιχνίδι με τηλεόραση: η οθόνη του κινητού κοιτάζει αντίθετα από τους παίκτες.',
         speed_slow: 'Αργά',
         speed_normal: 'Κανονικά',
         speed_fast: 'Γρήγορα',
@@ -1550,15 +1538,6 @@ function applyUiTranslations() {
     if (mpl) mpl.textContent = t('playersOnCamera');
     const msl = document.getElementById('menu-speed-label');
     if (msl) msl.textContent = t('speedLabel');
-    const mcl = document.getElementById('menu-camera-label');
-    if (mcl) mcl.textContent = t('cameraLabel');
-    const mch = document.getElementById('menu-camera-hint');
-    if (mch) mch.textContent = t('cameraBackHint');
-    for (const facing of ['front', 'back']) {
-        document.getElementById(`wrap-opt-camera-${facing}`)?.setAttribute('aria-label', t(`camera_${facing}`));
-        const txt = document.getElementById(`opt-camera-${facing}-text`);
-        if (txt) txt.textContent = `${facing === 'front' ? '🤳' : '📷'} ${t(`camera_${facing}`)}`;
-    }
     for (const speed of Object.keys(OBJECT_SPEEDS)) {
         document.getElementById(`wrap-opt-speed-${speed}`)?.setAttribute('aria-label', t(`speed_${speed}`));
         const radio = document.getElementById(`opt-speed-${speed}`);
@@ -1844,11 +1823,16 @@ function poseModelUrl(variant) {
  * хотя у него этой проблемы нет — как у iPad.
  */
 function poseDelegateOrder() {
-    /** ?delegate=gpu|cpu — проверить другой делегат на конкретном устройстве */
+    /** ?delegate=gpu|cpu|auto — принудительно выбрать делегат на конкретном устройстве */
     const forced = URL_PARAMS.get('delegate');
     if (forced === 'gpu') return ['GPU', 'CPU'];
     if (forced === 'cpu') return ['CPU', 'GPU'];
-    return trackTuning.android ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
+    if (forced === 'auto') return ['AUTO'];
+    /**
+     * Android: старт на CPU, а воркер в первые секунды проверяет GPU на тех же кадрах и переключается,
+     * если GPU быстрее и не путает стороны тела (src/pose/poseWorker.js, «Автовыбор делегата»).
+     */
+    return trackTuning.android ? ['AUTO'] : ['GPU', 'CPU'];
 }
 
 function poseLandmarkerOptions() {
@@ -1882,9 +1866,15 @@ async function initPoseWorker() {
         await client.init({
             wasmBase: getMediapipeWasmUrl(),
             modelUrl: poseModelUrl(variant),
+            /** Автовыбор: кандидат на GPU сразу с моделью full (если ?model= не задан) */
+            gpuModelUrl: URL_PARAMS.get('model') ? undefined : poseModelUrl('full'),
             delegates: poseDelegateOrder(),
             options: poseLandmarkerOptions()
         });
+        client.onDelegateChange = (delegate, reason) => {
+            mediapipePoseDelegate = delegate;
+            console.info(`[MediaPipe] автовыбор делегата: ${delegate} — ${reason}`);
+        };
         poseWorkerClient = client;
         mediapipePoseDelegate = client.delegate;
         console.info(
@@ -1906,7 +1896,8 @@ async function initPoseWorker() {
 function poseModelVariant() {
     const forced = URL_PARAMS.get('model');
     if (forced === 'lite' || forced === 'full' || forced === 'heavy') return forced;
-    return poseDelegateOrder()[0] === 'CPU' ? 'lite' : 'full';
+    /** CPU и автовыбор (стартует на CPU) — lite: full для CPU слишком тяжёлая */
+    return poseDelegateOrder()[0] === 'GPU' ? 'full' : 'lite';
 }
 
 async function createPoseLandmarkerInstance() {
@@ -2000,18 +1991,6 @@ optPlayers1?.addEventListener('change', () => {
 optPlayers2?.addEventListener('change', () => {
     if (optPlayers2.checked) applyPlayerModeFromUi(true);
 });
-
-{
-    const row = document.getElementById('menu-camera-row');
-    if (row) row.hidden = !CAMERA_CHOICE_AVAILABLE;
-    for (const facing of ['front', 'back']) {
-        const radio = document.getElementById(`opt-camera-${facing}`);
-        radio?.addEventListener('change', () => {
-            if (radio.checked) void switchCamera(facing);
-        });
-    }
-    syncCameraRadios();
-}
 
 for (const speed of Object.keys(OBJECT_SPEEDS)) {
     const radio = document.getElementById(`opt-speed-${speed}`);
@@ -2184,8 +2163,8 @@ function waitForVideoReady(el, timeoutMs = 20000) {
  * Наборы ограничений по убыванию желательности. На телефонах — 4:3: матрица камеры 4:3, а 16:9 — это
  * обрезка верха и низа (ноги игроков «выпадают» раньше). На ПК — 16:9 под широкий монитор.
  */
-function cameraConstraintSets(facing) {
-    const fm = facing === 'back' ? { facingMode: { ideal: 'environment' } } : { facingMode: 'user' };
+function cameraConstraintSets() {
+    const fm = { facingMode: 'user' };
     const sets = [];
     /**
      * Разрешение на скорость распознавания почти не влияет: оно идёт в воркере, а MediaPipe всё равно
@@ -2219,19 +2198,6 @@ async function applyWidestZoom(track) {
     }
 }
 
-/** Задняя сверхширокая камера по названию (iPhone: «Back Ultra Wide Camera»; Android обычно не подписывает) */
-async function findUltraWideBackCamera(currentId) {
-    try {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const hit = devices.find(
-            (d) => d.kind === 'videoinput' && d.deviceId !== currentId && /ultra|сверхшир|0[.,]5/i.test(d.label)
-        );
-        return hit?.deviceId ?? null;
-    } catch (_) {
-        return null;
-    }
-}
-
 async function openCameraStream(constraints) {
     stopVideoTracks();
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -2244,7 +2210,7 @@ async function openCameraStream(constraints) {
 /** Что открыто — для ?perf=1 и разбора проблем на конкретном телефоне */
 let cameraInfo = '';
 
-async function setupWebcam(facing = cameraFacing) {
+async function setupWebcam() {
     const nav = window.navigator;
     if (!nav.mediaDevices?.getUserMedia) {
         throw new Error("Webcam not supported.");
@@ -2255,24 +2221,12 @@ async function setupWebcam(facing = cameraFacing) {
     video.setAttribute("autoplay", "");
 
     let lastErr;
-    for (const constraints of cameraConstraintSets(facing)) {
+    for (const constraints of cameraConstraintSets()) {
         try {
-            let track = await openCameraStream(constraints);
-            if (facing === 'back') {
-                const ultra = await findUltraWideBackCamera(track.getSettings?.().deviceId);
-                if (ultra) {
-                    const { facingMode, ...size } = constraints.video === true ? {} : constraints.video;
-                    try {
-                        track = await openCameraStream({ video: { ...size, deviceId: { exact: ultra } } });
-                    } catch (e) {
-                        console.warn('Ultra-wide camera failed, keeping default back camera:', e);
-                        track = await openCameraStream(constraints);
-                    }
-                }
-            }
+            const track = await openCameraStream(constraints);
             const zoom = await applyWidestZoom(track);
             const camFps = track.getSettings?.().frameRate;
-            cameraInfo = `${facing} «${track.label || '?'}» ${video.videoWidth}×${video.videoHeight}${
+            cameraInfo = `«${track.label || '?'}» ${video.videoWidth}×${video.videoHeight}${
                 camFps ? ` @${Math.round(camFps)}fps` : ''
             }${zoom != null ? `, zoom ${zoom}` : CAMERA_WIDEST_ZOOM ? '' : ', zoom не трогали'}`;
             console.info(
@@ -2287,42 +2241,6 @@ async function setupWebcam(facing = cameraFacing) {
         }
     }
     throw lastErr ?? new Error("Could not open webcam");
-}
-
-/** Смена камеры из меню; если задней нет или она не открылась — возвращаемся к фронтальной */
-let cameraSwitching = false;
-
-async function switchCamera(facing) {
-    if (cameraSwitching || facing === cameraFacing) return;
-    cameraSwitching = true;
-    const prev = cameraFacing;
-    try {
-        await setupWebcam(facing);
-        cameraFacing = facing;
-        localStorage.setItem(STORAGE_CAMERA, facing);
-    } catch (e) {
-        console.warn('Camera switch failed:', e);
-        try {
-            await setupWebcam(prev);
-        } catch (_) {}
-    } finally {
-        cameraSwitching = false;
-        syncCameraRadios();
-        /** Новая камера — новые люди в кадре: сбрасываем позы, но не время кадров (VIDEO mode требует роста) */
-        const keepTs = lastDetectTsMs;
-        resetPoseDisplayState();
-        lastDetectTsMs = keepTs;
-        lastVideoTime = -1;
-        lastTakenFrameSeq = -1;
-        if (!isPlaying) void video.pause();
-    }
-}
-
-function syncCameraRadios() {
-    for (const facing of ['front', 'back']) {
-        const radio = document.getElementById(`opt-camera-${facing}`);
-        if (radio) radio.checked = cameraFacing === facing;
-    }
 }
 
 async function initializeRtmPose() {
@@ -3730,7 +3648,7 @@ function gameLoop(nowTime) {
             canvasCtx.strokeStyle = 'rgba(0, 243, 255, 0.8)';
             canvasCtx.lineWidth = 6;
             canvasCtx.shadowColor = 'rgba(0, 243, 255, 1)';
-            canvasCtx.shadowBlur = 15;
+            canvasCtx.shadowBlur = 15 * GLOW_SCALE;
             
             /** Все кости — один путь и один stroke: тень (glow) считается один раз, а не на каждую линию */
             canvasCtx.beginPath();
@@ -3795,7 +3713,7 @@ function gameLoop(nowTime) {
             canvasCtx.strokeStyle = '#00f3ff';
             canvasCtx.lineWidth = 4; // Thick glowing neon lines
             canvasCtx.shadowColor = '#00f3ff';
-            canvasCtx.shadowBlur = 20;
+            canvasCtx.shadowBlur = 20 * GLOW_SCALE;
             canvasCtx.beginPath();
             
             // Outer Ellipse

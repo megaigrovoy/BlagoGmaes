@@ -11,6 +11,8 @@ export class PoseWorkerClient {
     /** @param {{ useVideoFrame?: boolean }} [opts] useVideoFrame — передавать кадр как VideoFrame (Chrome) */
     constructor(opts = {}) {
         this.useVideoFrame = !!opts.useVideoFrame;
+        /** (delegate, reason) — воркер сменил делегат после автопроверки GPU */
+        this.onDelegateChange = null;
         this.worker = null;
         this.busy = false;
         this.latest = null;
@@ -49,6 +51,9 @@ export class PoseWorkerClient {
             this.stats.results++;
             this.stats.detectMs += m.ms;
             this.stats.latencyMs += performance.now() - this.submitMs;
+        } else if (m.type === 'delegate') {
+            this.delegate = m.delegate;
+            this.onDelegateChange?.(m.delegate, m.reason);
         } else if (m.type === 'error') {
             this.busy = false;
             console.warn('[pose-worker]', m.message);
