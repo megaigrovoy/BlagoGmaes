@@ -8,14 +8,16 @@
 const THUMB_WIDTH = 96;
 
 export class PoseWorkerClient {
-    constructor() {
+    /** @param {{ useVideoFrame?: boolean }} [opts] useVideoFrame — передавать кадр как VideoFrame (Chrome) */
+    constructor(opts = {}) {
+        this.useVideoFrame = !!opts.useVideoFrame;
         this.worker = null;
         this.busy = false;
         this.latest = null;
         this.delegate = '';
         this.lastTs = -1;
         /** Для ?perf=1 */
-        this.stats = { results: 0, detectMs: 0, latencyMs: 0 };
+        this.stats = { results: 0, detectMs: 0, latencyMs: 0, submits: 0, submitCostMs: 0 };
         this.submitMs = 0;
     }
 
@@ -66,18 +68,37 @@ export class PoseWorkerClient {
         this.lastTs = tsMs;
         this.busy = true;
         this.submitMs = performance.now();
+        const thumbWidth = wantThumb ? THUMB_WIDTH : 0;
+        if (this.useVideoFrame) {
+            let frame = null;
+            try {
+                frame = new VideoFrame(video, { timestamp: Math.round(tsMs * 1000) });
+            } catch (e) {
+                console.warn('[pose-worker] VideoFrame недоступен, переключаюсь на ImageBitmap:', e);
+                this.useVideoFrame = false;
+            }
+            if (frame) {
+                this.worker.postMessage({ type: 'frame', bitmap: frame, ts: tsMs, thumbWidth }, [frame]);
+                this.noteSubmitCost();
+                return true;
+            }
+        }
         createImageBitmap(video).then(
             (bitmap) =>
-                this.worker.postMessage(
-                    { type: 'frame', bitmap, ts: tsMs, thumbWidth: wantThumb ? THUMB_WIDTH : 0 },
-                    [bitmap]
-                ),
+                this.worker.postMessage({ type: 'frame', bitmap, ts: tsMs, thumbWidth }, [bitmap]),
             (e) => {
                 this.busy = false;
                 console.warn('[pose-worker] createImageBitmap:', e);
             }
         );
+        this.noteSubmitCost();
         return true;
+    }
+
+    /** Сколько главный поток потратил на отправку кадра (синхронная часть) */
+    noteSubmitCost() {
+        this.stats.submits++;
+        this.stats.submitCostMs += performance.now() - this.submitMs;
     }
 
     /** Новый результат (один раз): { ts, landmarks, thumb } или null */
@@ -104,10 +125,11 @@ export class PoseWorkerClient {
     takeStatsLine() {
         const s = this.stats;
         if (!s.results) return null;
-        const line = `поза в воркере (${this.delegate}): ${(s.detectMs / s.results).toFixed(1)} ms, задержка ${(
-            s.latencyMs / s.results
-        ).toFixed(0)} ms, ${s.results} кадров`;
-        this.stats = { results: 0, detectMs: 0, latencyMs: 0 };
+        const line =
+            `поза в воркере (${this.delegate}, ${this.useVideoFrame ? 'VideoFrame' : 'ImageBitmap'}): ` +
+            `${(s.detectMs / s.results).toFixed(1)} ms, задержка ${(s.latencyMs / s.results).toFixed(0)} ms, ` +
+            `${s.results} поз, отправка кадра в главном потоке ${(s.submitCostMs / Math.max(1, s.submits)).toFixed(1)} ms`;
+        this.stats = { results: 0, detectMs: 0, latencyMs: 0, submits: 0, submitCostMs: 0 };
         return line;
     }
 }

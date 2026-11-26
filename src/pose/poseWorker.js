@@ -8,6 +8,7 @@
  * Протокол:
  *   → { type:'init', wasmBase, modelUrl, delegates:['GPU','CPU'], options }   ← { type:'ready', delegate } | { type:'error' }
  *   → { type:'frame', bitmap, ts, thumbWidth }   ← { type:'result', ts, landmarks, thumb, ms }
+ *     bitmap — ImageBitmap или VideoFrame (Chrome/Android: без копирования кадра)
  *   → { type:'config', options }                 (setOptions, например numPoses)
  *
  * thumb — уменьшенный кадр (RGBA) для трекера игроков: сравнение по цвету одежды. Считать его здесь
@@ -36,9 +37,12 @@ let landmarker = null;
 let thumbCanvas = null;
 let thumbCtx = null;
 
+/** bitmap — ImageBitmap или VideoFrame (у него размеры в displayWidth/displayHeight) */
 function makeThumb(bitmap, width) {
     if (!width) return null;
-    const height = Math.max(1, Math.round((width * bitmap.height) / bitmap.width));
+    const bw = bitmap.displayWidth ?? bitmap.width;
+    const bh = bitmap.displayHeight ?? bitmap.height;
+    const height = Math.max(1, Math.round((width * bh) / bw));
     if (!thumbCanvas || thumbCanvas.width !== width || thumbCanvas.height !== height) {
         thumbCanvas = new OffscreenCanvas(width, height);
         thumbCtx = thumbCanvas.getContext('2d', { willReadFrequently: true });

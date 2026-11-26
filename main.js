@@ -13,6 +13,7 @@ const STORAGE_MUSIC_OFF = 'neon-ninja-music-off';
 const STORAGE_PLAYER_COUNT = 'neon-ninja-player-count';
 const STORAGE_UI_LANG = 'neon-ninja-ui-lang';
 const STORAGE_OBJECT_SPEED = 'neon-ninja-object-speed';
+const STORAGE_CAMERA = 'neon-ninja-camera';
 
 /**
  * Скорость полёта предметов — множитель времени их физики (траектория та же, просто медленнее).
@@ -112,6 +113,25 @@ const trackTuning = detectTrackTuning();
  */
 const LOW_FX = URL_PARAMS.get('fx') === 'low' || (URL_PARAMS.get('fx') !== 'high' && trackTuning.mobile);
 const RENDER_FRAME_MS = 1000 / 60;
+
+/**
+ * Показ кадра камеры:
+ *  - full  — весь кадр 4:3 с полосами по бокам экрана. На телефоне в горизонтали (~2.16:1) это в ~1.6 раза
+ *            больше по вертикали, чем при обрезке, — игрокам не нужно отходить так далеко;
+ *  - cover — на весь экран с обрезкой краёв кадра (как раньше).
+ * Игровое поле совпадает с видимым кадром, поэтому предметы никогда не летят над полосами.
+ * Переопределение: ?fit=full|cover
+ */
+const FRAME_FIT = ['full', 'cover'].includes(URL_PARAMS.get('fit'))
+    ? URL_PARAMS.get('fit')
+    : trackTuning.mobile
+    ? 'full'
+    : 'cover';
+
+/** front | back — какой камерой снимать игроков (back = самая широкая задняя, для игры с телевизором) */
+let cameraFacing = localStorage.getItem(STORAGE_CAMERA) === 'back' ? 'back' : 'front';
+/** Выбор камеры в меню — только на устройствах с сенсорным экраном (у ПК обычно одна камера) */
+const CAMERA_CHOICE_AVAILABLE = (navigator.maxTouchPoints || 0) > 0;
 /** Накопленное время с последнего отрисованного кадра (для ограничения 60 кадр/с) */
 let renderBudgetMs = 0;
 let lastRafMs = 0;
@@ -660,6 +680,40 @@ let visionTasksResolver = null;
 let mediapipePoseDelegate = 'CPU';
 let currentPoseResults = null;
 let lastVideoTime = -1;
+
+/**
+ * Новый кадр камеры. Для потока с камеры video.currentTime растёт непрерывно, а не скачком на кадр,
+ * поэтому сравнение currentTime срабатывало на каждом кадре отрисовки — и один и тот же кадр камеры
+ * распознавался по нескольку раз (лишняя нагрузка: на Android CPU-воркер работал без передышки).
+ * requestVideoFrameCallback сообщает о каждом реальном кадре; без него — запасной путь по currentTime.
+ */
+let videoFrameSeq = 0;
+let lastTakenFrameSeq = -1;
+let lastVideoFrameCbMs = 0;
+
+function startVideoFrameWatch() {
+    if (typeof video.requestVideoFrameCallback !== 'function') return;
+    const onFrame = () => {
+        videoFrameSeq++;
+        lastVideoFrameCbMs = performance.now();
+        video.requestVideoFrameCallback(onFrame);
+    };
+    video.requestVideoFrameCallback(onFrame);
+}
+
+/** Колбэки кадров приходят (видео играет и браузер их поддерживает) */
+function videoFrameWatchAlive() {
+    return lastVideoFrameCbMs > 0 && performance.now() - lastVideoFrameCbMs < 500;
+}
+
+function hasNewVideoFrame() {
+    return videoFrameWatchAlive() ? videoFrameSeq !== lastTakenFrameSeq : video.currentTime !== lastVideoTime;
+}
+
+function markVideoFrameTaken() {
+    lastTakenFrameSeq = videoFrameSeq;
+    lastVideoTime = video.currentTime;
+}
 /** Монотонный timestamp для detectForVideo (Android иногда откатывает video.currentTime) */
 let lastDetectTsMs = -1;
 /** Интерполяция display-landmarks между кадрами камеры (~30 fps → 120 Hz rAF) */
@@ -1217,6 +1271,10 @@ const I18N = {
         playersOneAria: 'Один игрок',
         playersTwoAria: 'Два игрока',
         speedLabel: 'Скорость',
+        cameraLabel: 'Камера',
+        camera_front: 'Фронтальная',
+        camera_back: 'Задняя широкая',
+        cameraBackHint: 'Задняя камера — для игры с телевизором: экран телефона смотрит от игроков.',
         speed_slow: 'Медленно',
         speed_normal: 'Обычно',
         speed_fast: 'Быстро',
@@ -1278,6 +1336,10 @@ const I18N = {
         playersOneAria: 'One player',
         playersTwoAria: 'Two players',
         speedLabel: 'Speed',
+        cameraLabel: 'Camera',
+        camera_front: 'Front',
+        camera_back: 'Back wide',
+        cameraBackHint: 'Back camera is for playing on a TV: the phone screen faces away from the players.',
         speed_slow: 'Slow',
         speed_normal: 'Normal',
         speed_fast: 'Fast',
@@ -1337,6 +1399,10 @@ const I18N = {
         playersOneAria: 'Ένας παίκτης',
         playersTwoAria: 'Δύο παίκτες',
         speedLabel: 'Ταχύτητα',
+        cameraLabel: 'Κάμερα',
+        camera_front: 'Μπροστινή',
+        camera_back: 'Πίσω ευρεία',
+        cameraBackHint: 'Η πίσω κάμερα είναι για παιχνίδι με τηλεόραση: η οθόνη του κινητού κοιτάζει αντίθετα από τους παίκτες.',
         speed_slow: 'Αργά',
         speed_normal: 'Κανονικά',
         speed_fast: 'Γρήγορα',
@@ -1475,6 +1541,15 @@ function applyUiTranslations() {
     if (mpl) mpl.textContent = t('playersOnCamera');
     const msl = document.getElementById('menu-speed-label');
     if (msl) msl.textContent = t('speedLabel');
+    const mcl = document.getElementById('menu-camera-label');
+    if (mcl) mcl.textContent = t('cameraLabel');
+    const mch = document.getElementById('menu-camera-hint');
+    if (mch) mch.textContent = t('cameraBackHint');
+    for (const facing of ['front', 'back']) {
+        document.getElementById(`wrap-opt-camera-${facing}`)?.setAttribute('aria-label', t(`camera_${facing}`));
+        const txt = document.getElementById(`opt-camera-${facing}-text`);
+        if (txt) txt.textContent = `${facing === 'front' ? '🤳' : '📷'} ${t(`camera_${facing}`)}`;
+    }
     for (const speed of Object.keys(OBJECT_SPEEDS)) {
         document.getElementById(`wrap-opt-speed-${speed}`)?.setAttribute('aria-label', t(`speed_${speed}`));
         const radio = document.getElementById(`opt-speed-${speed}`);
@@ -1750,10 +1825,6 @@ function syncPlayerCountRadios() {
     optPlayers2.checked = playerModeCount === 2;
 }
 
-/**
- * Модель BlazePose: на ПК — full (точнее точки, устойчивее при перекрытиях), на телефонах — lite
- * (там CPU-делегат, full слишком тяжёлая). Переопределение: ?model=lite|full|heavy
- */
 function poseModelUrl(variant) {
     return `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${variant}/float16/latest/pose_landmarker_${variant}.task`;
 }
@@ -1764,6 +1835,10 @@ function poseModelUrl(variant) {
  * хотя у него этой проблемы нет — как у iPad.
  */
 function poseDelegateOrder() {
+    /** ?delegate=gpu|cpu — проверить другой делегат на конкретном устройстве */
+    const forced = URL_PARAMS.get('delegate');
+    if (forced === 'gpu') return ['GPU', 'CPU'];
+    if (forced === 'cpu') return ['CPU', 'GPU'];
     return trackTuning.android ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
 }
 
@@ -1784,7 +1859,15 @@ async function initPoseWorker() {
     if (URL_PARAMS.get('poseWorker') === '0' || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') {
         return false;
     }
-    const client = new PoseWorkerClient();
+    /**
+     * Android/Chrome: кадр в воркер как VideoFrame — обёртка над кадром без копирования; createImageBitmap
+     * из <video> там заметно дороже. На iOS остаётся ImageBitmap (проверено, работает ровно).
+     * Переопределение: ?frame=videoframe|bitmap
+     */
+    const frameMode = URL_PARAMS.get('frame');
+    const useVideoFrame =
+        typeof VideoFrame !== 'undefined' && (frameMode === 'videoframe' || (frameMode !== 'bitmap' && trackTuning.android));
+    const client = new PoseWorkerClient({ useVideoFrame });
     try {
         const variant = poseModelVariant();
         await client.init({
@@ -1796,7 +1879,7 @@ async function initPoseWorker() {
         poseWorkerClient = client;
         mediapipePoseDelegate = client.delegate;
         console.info(
-            `[MediaPipe] pose в воркере: ${client.delegate}, model=${variant}, numPoses=${playerModeCount === 1 ? 1 : 2}, mobile=${trackTuning.mobile}, lowFx=${LOW_FX}`
+            `[MediaPipe] pose в воркере: ${client.delegate}, model=${variant}, numPoses=${playerModeCount === 1 ? 1 : 2}, кадр=${useVideoFrame ? 'VideoFrame' : 'ImageBitmap'}, mobile=${trackTuning.mobile}, lowFx=${LOW_FX}`
         );
         return true;
     } catch (e) {
@@ -1806,10 +1889,15 @@ async function initPoseWorker() {
     }
 }
 
+/**
+ * Модель BlazePose: full (точнее точки, увереннее находит второго человека, реже путает игроков)
+ * везде, где считает GPU; lite — там, где по умолчанию CPU (Android): full для него слишком тяжёлая.
+ * Переопределение: ?model=lite|full|heavy
+ */
 function poseModelVariant() {
     const forced = URL_PARAMS.get('model');
     if (forced === 'lite' || forced === 'full' || forced === 'heavy') return forced;
-    return trackTuning.mobile ? 'lite' : 'full';
+    return poseDelegateOrder()[0] === 'CPU' ? 'lite' : 'full';
 }
 
 async function createPoseLandmarkerInstance() {
@@ -1862,6 +1950,7 @@ async function recreatePoseLandmarker() {
         poseWorkerClient.setOptions({ numPoses: playerModeCount === 1 ? 1 : 2 });
         poseWorkerClient.reset();
         lastVideoTime = -1;
+        lastTakenFrameSeq = -1;
         resetPoseDisplayState();
         return;
     }
@@ -1869,6 +1958,7 @@ async function recreatePoseLandmarker() {
         rtmClient.setMaxPlayers(playerModeCount === 1 ? 1 : 2);
         rtmClient.reset();
         lastVideoTime = -1;
+        lastTakenFrameSeq = -1;
         resetPoseDisplayState();
         return;
     }
@@ -1880,6 +1970,7 @@ async function recreatePoseLandmarker() {
         poseLandmarker = null;
     }
     lastVideoTime = -1;
+    lastTakenFrameSeq = -1;
     currentPoseResults = null;
     resetPoseDisplayState();
     await createPoseLandmarkerInstance();
@@ -1900,6 +1991,18 @@ optPlayers1?.addEventListener('change', () => {
 optPlayers2?.addEventListener('change', () => {
     if (optPlayers2.checked) applyPlayerModeFromUi(true);
 });
+
+{
+    const row = document.getElementById('menu-camera-row');
+    if (row) row.hidden = !CAMERA_CHOICE_AVAILABLE;
+    for (const facing of ['front', 'back']) {
+        const radio = document.getElementById(`opt-camera-${facing}`);
+        radio?.addEventListener('change', () => {
+            if (radio.checked) void switchCamera(facing);
+        });
+    }
+    syncCameraRadios();
+}
 
 for (const speed of Object.keys(OBJECT_SPEEDS)) {
     const radio = document.getElementById(`opt-speed-${speed}`);
@@ -1942,26 +2045,37 @@ function readViewportSize() {
     return { w, h };
 }
 
-/** Последние применённые размеры — без лишнего сброса canvas */
-let lastResizeW = 0;
-let lastResizeH = 0;
+/** Последние применённые размеры (окно + кадр камеры) — без лишнего сброса canvas */
+let lastResizeKey = '';
+
+/** Прямоугольник игрового поля в окне: всё окно (cover) или вписанный кадр камеры (full) */
+function playAreaRect(vw, vh) {
+    const camW = video.videoWidth;
+    const camH = video.videoHeight;
+    if (FRAME_FIT !== 'full' || !camW || !camH) return { x: 0, y: 0, w: vw, h: vh };
+    const s = Math.min(vw / camW, vh / camH);
+    const w = Math.max(1, Math.round(camW * s));
+    const h = Math.max(1, Math.round(camH * s));
+    return { x: Math.floor((vw - w) / 2), y: Math.floor((vh - h) / 2), w, h };
+}
 
 function resizeCanvas() {
     const { w: vw, h: vh } = readViewportSize();
-    if (vw === lastResizeW && vh === lastResizeH) return;
-    lastResizeW = vw;
-    lastResizeH = vh;
+    const key = `${vw}x${vh}:${video.videoWidth}x${video.videoHeight}`;
+    if (key === lastResizeKey) return;
+    lastResizeKey = key;
 
-    let iw = vw;
-    let ih = vh;
+    const area = playAreaRect(vw, vh);
+    let iw = area.w;
+    let ih = area.h;
     const longEdge = Math.max(iw, ih);
     if (longEdge > MAX_CANVAS_LONG_EDGE_PX) {
         const s = MAX_CANVAS_LONG_EDGE_PX / longEdge;
-        iw = Math.max(1, Math.floor(vw * s));
-        ih = Math.max(1, Math.floor(vh * s));
+        iw = Math.max(1, Math.floor(area.w * s));
+        ih = Math.max(1, Math.floor(area.h * s));
     }
 
-    if ((iw < vw || ih < vh) && !loggedCanvasBufferCap) {
+    if ((iw < area.w || ih < area.h) && !loggedCanvasBufferCap) {
         loggedCanvasBufferCap = true;
         console.info(
             `[NeonNinjaCat] буфер canvas ограничен ${iw}×${ih} px (окно ${vw}×${vh}) — иначе полный размер сильно грузит GPU/CPU`
@@ -1974,8 +2088,10 @@ function resizeCanvas() {
 
     canvasElement.width = iw;
     canvasElement.height = ih;
-    canvasElement.style.width = `${vw}px`;
-    canvasElement.style.height = `${vh}px`;
+    canvasElement.style.width = `${area.w}px`;
+    canvasElement.style.height = `${area.h}px`;
+    canvasElement.style.left = `${area.x}px`;
+    canvasElement.style.top = `${area.y}px`;
 
     const gc = document.getElementById('game-container');
     if (gc) {
@@ -2007,6 +2123,9 @@ function scheduleResizeCanvas() {
 
 window.addEventListener('resize', scheduleResizeCanvas);
 window.visualViewport?.addEventListener('resize', scheduleResizeCanvas);
+/** Размер кадра камеры известен только после старта потока (и меняется при смене камеры) */
+video.addEventListener('loadedmetadata', resizeCanvas);
+video.addEventListener('resize', resizeCanvas);
 resizeCanvas();
 
 function stopVideoTracks() {
@@ -2047,7 +2166,66 @@ function waitForVideoReady(el, timeoutMs = 20000) {
     });
 }
 
-async function setupWebcam() {
+/**
+ * Наборы ограничений по убыванию желательности. На телефонах — 4:3: матрица камеры 4:3, а 16:9 — это
+ * обрезка верха и низа (ноги игроков «выпадают» раньше). На ПК — 16:9 под широкий монитор.
+ */
+function cameraConstraintSets(facing) {
+    const fm = facing === 'back' ? { facingMode: { ideal: 'environment' } } : { facingMode: 'user' };
+    const sets = [];
+    if (trackTuning.android) {
+        sets.push({ video: { width: { ideal: 640, max: 640 }, height: { ideal: 480, max: 480 }, frameRate: { ideal: 30, max: 30 }, ...fm } });
+    } else if (FRAME_FIT === 'full') {
+        sets.push({ video: { width: { ideal: 1280 }, height: { ideal: 960 }, aspectRatio: { ideal: 4 / 3 }, ...fm } });
+    }
+    sets.push(
+        { video: { width: { ideal: 1280 }, height: { ideal: 720 }, ...fm } },
+        { video: { width: { ideal: 640 }, height: { ideal: 480 }, ...fm } },
+        { video: fm },
+        { video: true }
+    );
+    return sets;
+}
+
+/** Самый широкий зум (меньше 1 — широкоугольный режим), если браузер даёт им управлять */
+async function applyWidestZoom(track) {
+    try {
+        const caps = track.getCapabilities?.();
+        if (!caps?.zoom || !Number.isFinite(caps.zoom.min)) return null;
+        const cur = track.getSettings?.().zoom ?? 1;
+        if (caps.zoom.min < cur - 1e-3) await track.applyConstraints({ advanced: [{ zoom: caps.zoom.min }] });
+        return caps.zoom.min;
+    } catch (_) {
+        return null;
+    }
+}
+
+/** Задняя сверхширокая камера по названию (iPhone: «Back Ultra Wide Camera»; Android обычно не подписывает) */
+async function findUltraWideBackCamera(currentId) {
+    try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const hit = devices.find(
+            (d) => d.kind === 'videoinput' && d.deviceId !== currentId && /ultra|сверхшир|0[.,]5/i.test(d.label)
+        );
+        return hit?.deviceId ?? null;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function openCameraStream(constraints) {
+    stopVideoTracks();
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = stream;
+    await waitForVideoReady(video, 25000);
+    await video.play();
+    return stream.getVideoTracks()[0];
+}
+
+/** Что открыто — для ?perf=1 и разбора проблем на конкретном телефоне */
+let cameraInfo = '';
+
+async function setupWebcam(facing = cameraFacing) {
     const nav = window.navigator;
     if (!nav.mediaDevices?.getUserMedia) {
         throw new Error("Webcam not supported.");
@@ -2057,32 +2235,28 @@ async function setupWebcam() {
     video.setAttribute("playsinline", "");
     video.setAttribute("autoplay", "");
 
-    const constraintSets = [];
-    if (trackTuning.android) {
-        constraintSets.push({
-            video: {
-                width: { ideal: 640, max: 640 },
-                height: { ideal: 480, max: 480 },
-                frameRate: { ideal: 30, max: 30 },
-                facingMode: 'user'
-            }
-        });
-    }
-    constraintSets.push(
-        { video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' } },
-        { video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' } },
-        { video: { facingMode: 'user' } },
-        { video: true }
-    );
-
     let lastErr;
-    for (const constraints of constraintSets) {
+    for (const constraints of cameraConstraintSets(facing)) {
         try {
-            stopVideoTracks();
-            const stream = await nav.mediaDevices.getUserMedia(constraints);
-            video.srcObject = stream;
-            await waitForVideoReady(video, 25000);
-            await video.play();
+            let track = await openCameraStream(constraints);
+            if (facing === 'back') {
+                const ultra = await findUltraWideBackCamera(track.getSettings?.().deviceId);
+                if (ultra) {
+                    const { facingMode, ...size } = constraints.video === true ? {} : constraints.video;
+                    try {
+                        track = await openCameraStream({ video: { ...size, deviceId: { exact: ultra } } });
+                    } catch (e) {
+                        console.warn('Ultra-wide camera failed, keeping default back camera:', e);
+                        track = await openCameraStream(constraints);
+                    }
+                }
+            }
+            const zoom = await applyWidestZoom(track);
+            cameraInfo = `${facing} «${track.label || '?'}» ${video.videoWidth}×${video.videoHeight}${
+                zoom != null ? `, zoom ${zoom}` : ''
+            }`;
+            console.info(`[NeonNinjaCat] камера: ${cameraInfo}, кадр на экране: ${FRAME_FIT}`);
+            resizeCanvas();
             return;
         } catch (e) {
             lastErr = e;
@@ -2091,6 +2265,42 @@ async function setupWebcam() {
         }
     }
     throw lastErr ?? new Error("Could not open webcam");
+}
+
+/** Смена камеры из меню; если задней нет или она не открылась — возвращаемся к фронтальной */
+let cameraSwitching = false;
+
+async function switchCamera(facing) {
+    if (cameraSwitching || facing === cameraFacing) return;
+    cameraSwitching = true;
+    const prev = cameraFacing;
+    try {
+        await setupWebcam(facing);
+        cameraFacing = facing;
+        localStorage.setItem(STORAGE_CAMERA, facing);
+    } catch (e) {
+        console.warn('Camera switch failed:', e);
+        try {
+            await setupWebcam(prev);
+        } catch (_) {}
+    } finally {
+        cameraSwitching = false;
+        syncCameraRadios();
+        /** Новая камера — новые люди в кадре: сбрасываем позы, но не время кадров (VIDEO mode требует роста) */
+        const keepTs = lastDetectTsMs;
+        resetPoseDisplayState();
+        lastDetectTsMs = keepTs;
+        lastVideoTime = -1;
+        lastTakenFrameSeq = -1;
+        if (!isPlaying) void video.pause();
+    }
+}
+
+function syncCameraRadios() {
+    for (const facing of ['front', 'back']) {
+        const radio = document.getElementById(`opt-camera-${facing}`);
+        if (radio) radio.checked = cameraFacing === facing;
+    }
 }
 
 async function initializeRtmPose() {
@@ -3349,6 +3559,10 @@ let handKeyLastSeenMs = new Map();
 /** Smoothed screen-space velocity per tip for short dropout extrapolation */
 let tipVelocityByKey = new Map();
 
+/** ?perf=1: частота кадров камеры и отрисованных кадров игры */
+let perfRenderedFrames = 0;
+let perfCamSeqAtWindowStart = 0;
+let perfWindowStartMs = 0;
 let perfFrameSumMs = 0;
 let perfFrameCount = 0;
 let perfLastLogMs = 0;
@@ -3390,11 +3604,12 @@ function gameLoop(nowTime) {
 
     let startTimeMs = performance.now();
     let gotNewVideoFrame = false;
+    if (DEBUG_FRAME_PERF) perfRenderedFrames++;
 
     if (rtmClient) {
         /** RTM считается в worker асинхронно: кадр уходит, когда worker свободен; результат приходит позже */
-        if (lastVideoTime !== video.currentTime && rtmClient.submit(video)) {
-            lastVideoTime = video.currentTime;
+        if (hasNewVideoFrame() && rtmClient.submit(video)) {
+            markVideoFrameTaken();
         }
         const rtmPersons = rtmClient.takeResult();
         if (rtmPersons) {
@@ -3405,11 +3620,11 @@ function gameLoop(nowTime) {
         }
     } else if (poseWorkerClient) {
         /** Распознавание в воркере: кадр уходит, когда воркер свободен; результат забираем, когда готов */
-        if (lastVideoTime !== video.currentTime) {
+        if (hasNewVideoFrame()) {
             let frameTsMs = Number.isFinite(video.currentTime) ? video.currentTime * 1000 : startTimeMs;
             if (frameTsMs <= lastDetectTsMs) frameTsMs = lastDetectTsMs + 1;
             if (poseWorkerClient.submit(video, frameTsMs, playerModeCount > 1)) {
-                lastVideoTime = video.currentTime;
+                markVideoFrameTaken();
                 lastDetectTsMs = frameTsMs;
             }
         }
@@ -3419,8 +3634,8 @@ function gameLoop(nowTime) {
             commitPoseTargetsFromFrame(trackedPersons, nowTime, poseRes.ts);
             updatePositionHints(trackedPersons, nowTime);
         }
-    } else if (lastVideoTime !== video.currentTime) {
-        lastVideoTime = video.currentTime;
+    } else if (hasNewVideoFrame()) {
+        markVideoFrameTaken();
         gotNewVideoFrame = true;
         /** Время кадра видео (мс) — строго монотонное для VIDEO mode */
         let frameTsMs = Number.isFinite(video.currentTime) ? video.currentTime * 1000 : startTimeMs;
@@ -3955,6 +4170,16 @@ function gameLoop(nowTime) {
             console.info(
                 `[perf] среднее за кадр ${avg.toFixed(1)} ms (n=${perfFrameCount}). >22 ms — риск фризов; вкладка Performance.`
             );
+            const secs = Math.max(0.001, (t - (perfWindowStartMs || t - 2500)) / 1000);
+            const camFps = videoFrameWatchAlive()
+                ? `${((videoFrameSeq - perfCamSeqAtWindowStart) / secs).toFixed(0)} кадр/с`
+                : 'н/д';
+            console.info(
+                `[perf] камера ${camFps}, игра ${(perfRenderedFrames / secs).toFixed(0)} кадр/с; ${cameraInfo}`
+            );
+            perfCamSeqAtWindowStart = videoFrameSeq;
+            perfRenderedFrames = 0;
+            perfWindowStartMs = t;
             const workerLine = poseWorkerClient?.takeStatsLine();
             if (workerLine) console.info(`[perf] ${workerLine}`);
             const rtmLine = rtmClient?.takeStatsLine();
@@ -4014,6 +4239,7 @@ function showStartError(e) {
 async function start() {
     try {
         await setupWebcam();
+        startVideoFrameWatch();
         await initializeModels();
     } catch (e) {
         showStartError(e);
